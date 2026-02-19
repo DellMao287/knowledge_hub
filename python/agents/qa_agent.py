@@ -1,0 +1,325 @@
+"""
+问答 Agent — 混合检索 (Vector + Graph) + 多跳推理 + 答案生成
+
+核心能力:
+  1. 意图识别 & 查询改写
+  2. 向量检索 (语义相似度)
+  3. 图谱检索 (Cypher 查询 / 子图遍历)
+  4. 混合排序 & 重排序
+  5. 基于检索结果的答案生成（带引用来源）
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Dict, List, Optional
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+
+from config import settings
+from services.knowledge_graph import KnowledgeGraphService
+from services.vector_store import VectorStoreService
+from utils import ExternalAPIError, get_logger, retry_on_failure
+
+logger = get_logger(__name__)
+
+
+class QueryIntent(str, Enum):
+    """查询意图枚举"""
+    FACTOID = "factoid"           # 事实型问题（谁/什么/哪里/何时）
+    ANALYTICAL = "analytical"     # 分析型问题（为什么/怎么理解）
+    COMPARATIVE = "comparative"   # 对比型问题（A和B有什么区别）
+    PROCEDURAL = "procedural"     # 流程型问题（怎么做/步骤）
+    EXPLORATORY = "exploratory"   # 探索型问题（有哪些/概述）
+
+
+@dataclass(frozen=True)
+class RetrievedContext:
+    """检索到的上下文信息"""
+    content: str
+    source: str
+    score: float
+    retrieval_type: str  # "vector" | "graph" | "hybrid"
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class QAResult:
+    """问答结果"""
+    question: str
+    answer: str
+    contexts: List[RetrievedContext]
+    intent: QueryIntent
+    confidence: float
+    reasoning_steps: List[str] = field(default_factory=list)
+
+
+INTENT_PROMPT: str = """\
+你是一个查询意图分类器。根据用户问题，返回意图类别（只返回类别名）：
+- factoid: 事实型（谁/什么/哪里/何时）
+- analytical: 分析型（为什么/怎么理解）
+- comparative: 对比型（A和B有什么区别）
+- procedural: 流程型（怎么做/步骤）
+- exploratory: 探索型（有哪些/概述）
+"""
+
+QUERY_REWRITE_PROMPT: str = """\
+你是一个查询改写专家。将用户问题改写为更适合检索的形式。
+要求：
+1. 提取核心实体和关键词
+2. 生成 1-3 个检索查询
+3. 返回 JSON: {"queries": ["查询1", "查询2"], "entities": ["实体1"], "keywords": ["关键词1"]}
+"""
+
+CYPHER_GENERATION_PROMPT: str = """\
+你是一个 Neo4j Cypher 查询生成专家。根据用户问题和提取的实体，生成 Cypher 查询。
+
+知识图谱 Schema:
+- 节点标签: Person, Organization, Technology, Product, Concept, Location
+- 关系类型: belongs_to, works_at, located_in, developed_by, related_to, part_of, uses, depends_on
+- 节点属性: name, type, description, created_at, version
+
+生成 1-2 条 Cypher 查询，返回 JSON: {"queries": ["MATCH ...", "MATCH ..."]}
+只返回 JSON，不要其他文字。
+"""
+
+ANSWER_PROMPT: str = """\
+你是一个专业的企业知识问答助手。根据检索到的上下文信息回答用户问题。
+
+要求：
+1. 答案必须基于提供的上下文，不要编造
+2. 如果上下文信息不足，明确告知用户
+3. 引用信息来源（如 [来源: xxx]）
+4. 如果涉及多个信息源，综合分析后给出结论
+5. 保持专业、准确、简洁
+"""
+
+
+class QAAgent:
+    """
+    问答 Agent
+
+    工作流:
+      query → intent_classify → rewrite → parallel_retrieve → rerank → generate_answer
+    """
+
+    def __init__(
+        self,
+        vector_store: Optional[VectorStoreService] = None,
+        knowledge_graph: Optional[KnowledgeGraphService] = None,
+    ) -> None:
+        self._llm = ChatOpenAI(
+            model=settings.openai_model,
+            api_key=settings.openai_api_key,
+            base_url=str(settings.openai_base_url),
+            temperature=settings.llm_temperature,
+            max_tokens=settings.llm_max_tokens,
+            request_timeout=settings.llm_timeout,
+        )
+        self._vector_store = vector_store
+        self._knowledge_graph = knowledge_graph
+
+    # ── public API ───────────────────────────────────────────
+
+    async def answer(self, question: str) -> QAResult:
+        """完整问答流程"""
+        logger.debug("Starting QA workflow", extra={"question": question[:50]})
+        
+        intent = await self._classify_intent(question)
+        logger.debug("Intent classified", extra={"intent": intent.value})
+        
+        rewritten = await self._rewrite_query(question)
+        logger.debug("Query rewritten", extra={"queries": rewritten.get("queries", [])})
+
+        vector_contexts = await self._vector_retrieve(rewritten)
+        logger.debug("Vector retrieval completed", extra={"count": len(vector_contexts)})
+        
+        graph_contexts = await self._graph_retrieve(question, rewritten)
+        logger.debug("Graph retrieval completed", extra={"count": len(graph_contexts)})
+
+        all_contexts = self._hybrid_rerank(vector_contexts + graph_contexts)
+        top_contexts = all_contexts[:8]
+
+        answer_text, reasoning = await self._generate_answer(question, top_contexts, intent)
+
+        result = QAResult(
+            question=question,
+            answer=answer_text,
+            contexts=top_contexts,
+            intent=intent,
+            confidence=self._calc_confidence(top_contexts),
+            reasoning_steps=reasoning,
+        )
+        
+        logger.info("QA completed", extra={"confidence": result.confidence})
+        return result
+
+    # ── intent classification ────────────────────────────────
+
+    @retry_on_failure(max_attempts=3, backoff_factor=1.0)
+    async def _classify_intent(self, question: str) -> QueryIntent:
+        messages = [
+            SystemMessage(content=INTENT_PROMPT),
+            HumanMessage(content=question),
+        ]
+        resp = await self._llm.ainvoke(messages)
+        raw = resp.content.strip().lower()
+        
+        for intent in QueryIntent:
+            if intent.value in raw:
+                return intent
+        
+        return QueryIntent.FACTOID
+
+    # ── query rewriting ──────────────────────────────────────
+
+    @retry_on_failure(max_attempts=3, backoff_factor=1.0)
+    async def _rewrite_query(self, question: str) -> Dict[str, List[str]]:
+        messages = [
+            SystemMessage(content=QUERY_REWRITE_PROMPT),
+            HumanMessage(content=question),
+        ]
+        resp = await self._llm.ainvoke(messages)
+        
+        try:
+            cleaned = resp.content.strip()
+            if cleaned.startswith("```"):
+                cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0]
+            return json.loads(cleaned)
+        except (json.JSONDecodeError, IndexError) as e:
+            logger.warning(f"Query rewrite failed, using fallback: {e}")
+            return {"queries": [question], "entities": [], "keywords": []}
+
+    # ── vector retrieval ─────────────────────────────────────
+
+    async def _vector_retrieve(self, rewritten: Dict[str, List[str]]) -> List[RetrievedContext]:
+        if not self._vector_store:
+            return []
+
+        contexts: List[RetrievedContext] = []
+        for query in rewritten.get("queries", []):
+            results = await self._vector_store.search(query, top_k=5)
+            for doc, score in results:
+                contexts.append(RetrievedContext(
+                    content=doc.get("content", ""),
+                    source=doc.get("source", "vector_store"),
+                    score=score,
+                    retrieval_type="vector",
+                    metadata=doc.get("metadata", {}),
+                ))
+        return contexts
+
+    # ── graph retrieval ──────────────────────────────────────
+
+    @retry_on_failure(max_attempts=3, backoff_factor=1.0)
+    async def _graph_retrieve(self, question: str, rewritten: Dict[str, List[str]]) -> List[RetrievedContext]:
+        if not self._knowledge_graph:
+            return []
+
+        entities = rewritten.get("entities", [])
+        messages = [
+            SystemMessage(content=CYPHER_GENERATION_PROMPT),
+            HumanMessage(content=f"问题: {question}\n实体: {entities}"),
+        ]
+        resp = await self._llm.ainvoke(messages)
+        
+        try:
+            cleaned = resp.content.strip()
+            if cleaned.startswith("```"):
+                cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0]
+            cypher_data = json.loads(cleaned)
+        except (json.JSONDecodeError, IndexError) as e:
+            logger.warning(f"Cypher generation failed: {e}")
+            cypher_data = {"queries": []}
+
+        contexts: List[RetrievedContext] = []
+        for cypher in cypher_data.get("queries", []):
+            try:
+                records = await self._knowledge_graph.execute_cypher(cypher)
+                for record in records:
+                    contexts.append(RetrievedContext(
+                        content=str(record),
+                        source="knowledge_graph",
+                        score=0.8,
+                        retrieval_type="graph",
+                        metadata={"cypher": cypher},
+                    ))
+            except Exception as e:
+                logger.debug(f"Cypher execution failed: {e}")
+                continue
+        
+        return contexts
+
+    # ── hybrid reranking ─────────────────────────────────────
+
+    @staticmethod
+    def _hybrid_rerank(contexts: List[RetrievedContext]) -> List[RetrievedContext]:
+        """
+        混合重排序：向量分数 + 图谱分数加权
+        图谱检索结果天然带有结构化关系，给予略高权重
+        """
+        weight_map: Dict[str, float] = {"vector": 1.0, "graph": 1.2, "hybrid": 1.1}
+        
+        # 加权分数
+        weighted_contexts = [
+            RetrievedContext(
+                content=c.content,
+                source=c.source,
+                score=c.score * weight_map.get(c.retrieval_type, 1.0),
+                retrieval_type=c.retrieval_type,
+                metadata=c.metadata,
+            )
+            for c in contexts
+        ]
+
+        # 去重
+        seen: set[str] = set()
+        unique: List[RetrievedContext] = []
+        for ctx in weighted_contexts:
+            key = ctx.content[:100]
+            if key not in seen:
+                seen.add(key)
+                unique.append(ctx)
+
+        # 排序
+        unique.sort(key=lambda c: c.score, reverse=True)
+        return unique
+
+    # ── answer generation ────────────────────────────────────
+
+    @retry_on_failure(max_attempts=3, backoff_factor=1.0)
+    async def _generate_answer(
+        self,
+        question: str,
+        contexts: List[RetrievedContext],
+        intent: QueryIntent,
+    ) -> tuple[str, List[str]]:
+        context_text = "\n\n".join(
+            f"[来源 {i+1}: {c.source} | 类型: {c.retrieval_type} | 分数: {c.score:.2f}]\n{c.content}"
+            for i, c in enumerate(contexts)
+        )
+        reasoning_steps = [
+            f"识别问题意图: {intent.value}",
+            f"检索到 {len(contexts)} 条相关上下文",
+            f"向量检索: {sum(1 for c in contexts if c.retrieval_type == 'vector')} 条",
+            f"图谱检索: {sum(1 for c in contexts if c.retrieval_type == 'graph')} 条",
+        ]
+
+        messages = [
+            SystemMessage(content=ANSWER_PROMPT),
+            HumanMessage(content=f"上下文信息:\n{context_text}\n\n用户问题: {question}"),
+        ]
+        resp = await self._llm.ainvoke(messages)
+        reasoning_steps.append("答案生成完成")
+        
+        return resp.content, reasoning_steps
+
+    @staticmethod
+    def _calc_confidence(contexts: List[RetrievedContext]) -> float:
+        if not contexts:
+            return 0.0
+        avg_score = sum(c.score for c in contexts) / len(contexts)
+        return min(avg_score, 1.0)
